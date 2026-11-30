@@ -5,7 +5,7 @@ buildscript {
     // equal or newer version (`./gradlew buildEnvironment`, `./gradlew :app:dependencies`).
     val patchedBuildTools = listOf(
         "org.bouncycastle:bcprov-jdk18on:1.85",
-        "org.bouncycastle:bcpkix-jdk18on:1.85",
+        "org.bouncycastle:bcpkix-jdk18on:1.87",
         "org.bouncycastle:bcutil-jdk18on:1.85",
         "com.google.guava:guava:33.7.2-jre",
         "org.bitbucket.b_c:jose4j:0.9.6",
