@@ -1,9 +1,12 @@
 package io.github.kevin77688.uvd.extractor.youtube
 
+import android.util.Log
 import io.github.kevin77688.uvd.R
+import io.github.kevin77688.uvd.core.Http
 import io.github.kevin77688.uvd.core.UserException
 import io.github.kevin77688.uvd.extractor.Extraction
 import io.github.kevin77688.uvd.extractor.Extractor
+import io.github.kevin77688.uvd.extractor.HlsPlaylist
 import io.github.kevin77688.uvd.extractor.LinkFinder
 import io.github.kevin77688.uvd.extractor.MediaItem
 import io.github.kevin77688.uvd.extractor.MediaSource
@@ -20,14 +23,19 @@ import org.schabi.newpipe.extractor.stream.Stream
 import org.schabi.newpipe.extractor.stream.StreamInfo
 import org.schabi.newpipe.extractor.stream.StreamType
 import org.schabi.newpipe.extractor.stream.VideoStream
+import java.io.IOException
+import java.util.Base64
 
 /**
  * YouTube videos, Shorts and youtu.be links, via NewPipeExtractor (handles stream URL deciphering).
  * Picks the best H.264 video-only stream + best original-language AAC audio (merged into one MP4,
- * up to 1080p, plays everywhere), falling back to the best muxed progressive stream.
+ * up to 1080p, plays everywhere): from the HLS stream if there is one, else from the plain files,
+ * falling back to the best muxed progressive stream.
  */
 object YouTubeExtractor : Extractor {
     override val platform = Platform.YOUTUBE
+
+    private const val TAG = "UVD"
 
     private val idRegex = Regex("""^[A-Za-z0-9_-]{11}$""")
     private val pathId = Regex("""^/(?:shorts|live|embed|v|e)/([A-Za-z0-9_-]{11})""")
@@ -59,7 +67,9 @@ object YouTubeExtractor : Extractor {
         val muxed = info.videoStreams.filter(::isDownloadable)
             .maxWithOrNull(compareBy<VideoStream>({ pixels(it) }, { it.bitrate }))
 
+        val hls = hlsItem(info.hlsUrl)
         val item = when {
+            hls != null -> hls
             video != null && audio != null && pixels(video) > (muxed?.let(::pixels) ?: 0) ->
                 MediaItem(MediaType.VIDEO, source(video), audio = source(audio), extension = "mp4")
             muxed != null ->
@@ -69,6 +79,39 @@ object YouTubeExtractor : Extractor {
             else -> throw UserException(R.string.err_extract_failed, platform.displayName)
         }
         return Extraction(platform, title = info.name, items = listOf(item))
+    }
+
+    /**
+     * The best H.264 quality of the HLS stream YouTube offers next to the plain files, or null when it
+     * has none. Preferred because since September 2026 most plain file URLs answer 403 after the first
+     * megabyte (see PLAN.md), while the HLS stream stays readable.
+     */
+    private suspend fun hlsItem(url: String?): MediaItem? {
+        if (url.isNullOrEmpty()) return null
+        val headers = mapOf("User-Agent" to YoutubeParsingHelper.getVisionOsUserAgent(null))
+        return try {
+            val master = HlsPlaylist.master(Http.retrying { Http.getText(url, headers) }, url)
+            val video = master.variants.filter { "avc1" in it.codecs }
+                .maxWithOrNull(compareBy({ it.width * it.height }, { it.frameRate }, { it.bandwidth }))
+            val tracks = master.audio.filter { it.group == video?.audioGroup }
+            val audio = tracks.firstOrNull(::isOriginalTrack) ?: tracks.firstOrNull { it.isDefault } ?: tracks.firstOrNull()
+            if (video == null || audio == null) return null
+            val (videoSource, audioSource) = listOf(video.url, audio.url).map { playlist ->
+                val parts = HlsPlaylist.parts(Http.retrying { Http.getText(playlist, headers) }, playlist) ?: return null
+                MediaSource(playlist, headers, parts)
+            }
+            Log.i(TAG, "youtube: HLS ${video.width}x${video.height}@${video.frameRate}, ${videoSource.parts.size} parts")
+            MediaItem(MediaType.VIDEO, videoSource, audio = audioSource, extension = "mp4")
+        } catch (e: IOException) {
+            Log.w(TAG, "youtube: HLS not available, using plain files: $e")
+            null
+        }
+    }
+
+    /** Videos with dubbed sound describe each track in base64, for example "acont original, lang en-US". */
+    private fun isOriginalTrack(audio: HlsPlaylist.Audio): Boolean {
+        val tags = audio.attributes["YT-EXT-XTAGS"] ?: return false
+        return runCatching { String(Base64.getUrlDecoder().decode(tags), Charsets.ISO_8859_1) }.getOrDefault("").contains("original")
     }
 
     private fun isDownloadable(s: Stream) = s.isUrl && s.deliveryMethod == DeliveryMethod.PROGRESSIVE_HTTP

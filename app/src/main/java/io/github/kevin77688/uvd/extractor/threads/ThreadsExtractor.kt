@@ -22,22 +22,29 @@ import org.json.JSONTokener
 object ThreadsExtractor : Extractor {
     override val platform = Platform.THREADS
 
+    private const val MEDIA_TYPE_VIDEO = 2
+    private const val MEDIA_TYPE_CAROUSEL = 8
     private const val MEDIA_TYPE_TEXT = 19
     private val linkRegex = Regex(
-        """^https?://(?:www\.)?threads\.(?:com|net)/(?:@[\w.]+/post/[\w-]+|share/[\w-]+|t/[\w-]+)""",
+        """^https?://(?:www\.)?threads\.(?:com|net)/(?:(?:@|%40)?[\w.]+/post/[\w-]+|share/[\w-]+|t/[\w-]+)""",
         RegexOption.IGNORE_CASE,
     )
-    private val postRegex = Regex("""threads\.(?:com|net)/@([\w.]+)/post/([\w-]+)""", RegexOption.IGNORE_CASE)
+    private val postRegex = Regex("""threads\.(?:com|net)/(?:@|%40)?([\w.]+)/post/([\w-]+)""", RegexOption.IGNORE_CASE)
     private val scriptRegex = Regex("""<script type="application/json"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
 
     /** Drops the query string (tracking parameters) and anything after the post code. */
-    override fun accept(url: String): String? = linkRegex.find(url)?.value
+    override fun accept(url: String): String? =
+        linkRegex.find(url)?.let { "https://" + it.value.substringAfter("://") }
 
     override suspend fun extract(url: String): Extraction {
-        val (user, code) = parsePost(url) ?: Http.retrying { resolveShareLink(url) }
-        val html = Http.retrying { Http.getText("https://www.threads.com/@$user/post/$code", BROWSER_NAVIGATION) }
-        val post = findPost(html, code) ?: throw UserException(R.string.err_threads_unreadable)
-        return Extraction(platform, title = "@$user", items = mediaItems(post))
+        val requested = parsePost(url) ?: Http.retrying { resolveShareLink(url) }
+        val page = Http.retrying {
+            Http.getPage("https://www.threads.com/@${requested.first}/post/${requested.second}", BROWSER_NAVIGATION)
+        }
+        // A repost has its own code but redirects to the original post, so look for the code we ended up at.
+        val (user, code) = parsePost(page.url) ?: requested
+        val items = findMedia(page.body, code) ?: throw UserException(R.string.err_threads_unreadable)
+        return Extraction(platform, title = "@$user", items = items)
     }
 
     /** (username, post code) for canonical post URLs; null for share / short links. */
@@ -61,7 +68,11 @@ object ThreadsExtractor : Extractor {
         "Upgrade-Insecure-Requests" to "1",
     )
 
-    private fun findPost(html: String, code: String): JSONObject? {
+    /**
+     * Media of post [code]; empty when it has none, null when the page doesn't hold the complete post.
+     * The page may also contain stubs of the same post, so the candidate with the most items wins.
+     */
+    private fun findMedia(html: String, code: String): List<MediaItem>? {
         val needle = "\"$code\""
         val candidates = mutableListOf<JSONObject>()
         for (match in scriptRegex.findAll(html)) {
@@ -74,8 +85,7 @@ object ThreadsExtractor : Extractor {
             }
             collect(root, code, candidates)
         }
-        // The page also contains stubs of the same post; prefer the one that carries media.
-        return candidates.firstOrNull { mediaItems(it).isNotEmpty() } ?: candidates.firstOrNull()
+        return candidates.mapNotNull(::mediaItems).maxByOrNull { it.size }
     }
 
     /** Recursively gathers objects for post [code] — the page also holds replies and suggestions. */
@@ -91,26 +101,45 @@ object ThreadsExtractor : Extractor {
     }
 
     /**
-     * The post's own media; for a text post that shows another post inline (for example a shared
-     * Instagram reel, in `text_post_app_info.linked_inline_media`), that post's media.
+     * The post's own media. A text post can show another post's media instead: one shared inline (for
+     * example an Instagram reel, in `linked_inline_media`) or a quoted post (`share_info.quoted_post`),
+     * which may itself be such a text post. Null when the data is incomplete.
      */
-    private fun mediaItems(post: JSONObject): List<MediaItem> = ownMedia(post).ifEmpty {
-        post.optJSONObject("text_post_app_info")?.optJSONObject("linked_inline_media")?.let(::ownMedia).orEmpty()
+    private fun mediaItems(post: JSONObject): List<MediaItem>? {
+        val own = ownMedia(post) ?: return null
+        if (own.isNotEmpty()) return own
+        val info = post.optJSONObject("text_post_app_info") ?: return own
+        val shown = listOfNotNull(
+            info.optJSONObject("linked_inline_media"),
+            info.optJSONObject("share_info")?.optJSONObject("quoted_post"),
+        )
+        for (other in shown) {
+            val items = mediaItems(other) ?: return null
+            if (items.isNotEmpty()) return items
+        }
+        return own
     }
 
-    /** media_type: 1 image, 2 video, 8 carousel (see carousel_media), 19 text only. */
-    private fun ownMedia(post: JSONObject): List<MediaItem> {
-        if (post.optInt("media_type") == MEDIA_TYPE_TEXT) return emptyList()
+    /**
+     * media_type: 1 image, 2 video, 8 carousel (see carousel_media), 19 text only.
+     * Null for a stub: a carousel without items, or a video without its file. Those still carry a
+     * cover image, which must not be saved as if it were the post.
+     */
+    private fun ownMedia(post: JSONObject): List<MediaItem>? {
+        val type = post.optInt("media_type")
+        if (type == MEDIA_TYPE_TEXT) return emptyList()
         val carousel = post.optJSONArray("carousel_media")
         val nodes = if (carousel != null && carousel.length() > 0) {
             (0 until carousel.length()).mapNotNull { carousel.optJSONObject(it) }
         } else {
+            if (type == MEDIA_TYPE_CAROUSEL) return null
             listOf(post)
         }
         return nodes.mapNotNull { node ->
             val video = node.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url").orEmpty()
             when {
-                video.isNotEmpty() -> MediaItem(MediaType.VIDEO, MediaSource(video), extension = "mp4")
+                video.startsWith("http") -> MediaItem(MediaType.VIDEO, MediaSource(video), extension = "mp4")
+                node.optInt("media_type") == MEDIA_TYPE_VIDEO -> return null
                 else -> bestImage(node)?.let { MediaItem(MediaType.IMAGE, MediaSource(it), extension = "jpg") }
             }
         }
@@ -124,7 +153,7 @@ object ThreadsExtractor : Extractor {
         for (i in 0 until candidates.length()) {
             val c = candidates.optJSONObject(i) ?: continue
             val area = c.optLong("width") * c.optLong("height")
-            if (area > bestArea && c.optString("url").isNotEmpty()) {
+            if (area > bestArea && c.optString("url").startsWith("http")) {
                 best = c
                 bestArea = area
             }

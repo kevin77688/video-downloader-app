@@ -4,15 +4,18 @@ import android.content.Context
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.provider.DocumentsContract
+import android.util.Log
 import android.webkit.MimeTypeMap
 import io.github.kevin77688.uvd.R
 import io.github.kevin77688.uvd.core.UserException
 import io.github.kevin77688.uvd.extractor.Extractors
 import io.github.kevin77688.uvd.extractor.MediaItem
+import io.github.kevin77688.uvd.extractor.MediaSource
 import io.github.kevin77688.uvd.extractor.MediaType
 import io.github.kevin77688.uvd.settings.AppSettings
 import io.github.kevin77688.uvd.storage.FileNames
 import io.github.kevin77688.uvd.storage.MediaFolder
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -24,10 +27,12 @@ import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
+import java.io.IOException
 import java.util.Locale
 import java.util.concurrent.CopyOnWriteArrayList
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 
 /** One full job: link → extractor → parallel segmented downloads (→ merge) → save into the SAF folder. */
 object DownloadJob {
@@ -35,10 +40,25 @@ object DownloadJob {
     private const val PARALLEL_ITEMS = 4
     private const val REPORT_INTERVAL_MS = 250L
 
-    /** Returns the number of files saved. [onStatus] progress is 0..1, or null when unknown. */
-    suspend fun run(context: Context, match: Extractors.Match, onStatus: (String, Float?) -> Unit): Int =
+    private const val TEMP_SUFFIX = SegmentedDownloader.TEMP_SUFFIX
+
+    /**
+     * [saved] of [total] items ended up in the folder; at least one, else [run] throws.
+     * [error] is why others are missing, when known.
+     */
+    data class Result(val saved: Int, val total: Int, val error: Exception?)
+
+    /** Removes temporary files left behind by a killed process. Call only while no job is running. */
+    fun deleteLeftovers(context: Context) {
+        context.cacheDir.listFiles { f -> f.name.endsWith(TEMP_SUFFIX) }?.forEach { it.delete() }
+    }
+
+    /** Downloads everything behind [match]. [onStatus] progress is 0..1, or null when unknown. */
+    suspend fun run(context: Context, match: Extractors.Match, onStatus: (String, Float?) -> Unit): Result =
         withContext(Dispatchers.IO) {
             val tree = AppSettings.validFolder(context) ?: throw UserException(R.string.err_no_folder)
+            // Find out now, not after downloading, that the folder was deleted in the meantime.
+            if (!MediaFolder.exists(context, tree)) throw UserException(R.string.err_folder_write)
 
             onStatus(context.getString(R.string.status_fetching, match.platform.displayName), null)
             val extraction = match.extractor.extract(match.url)
@@ -58,19 +78,38 @@ object DownloadJob {
                     delay(REPORT_INTERVAL_MS)
                 }
             }
-            try {
+            // One broken item must not discard the rest of the post, unless the rest would fail as well.
+            val fatal = AtomicReference<Exception>()
+            val errors = try {
                 extraction.items.mapIndexed { index, item ->
                     async {
-                        itemSlots.withPermit {
-                            downloadItem(context, tree, base, index, total, item, threads, connections, progress[index])
+                        try {
+                            itemSlots.withPermit {
+                                fatal.get()?.let { throw it }
+                                downloadItem(context, tree, base, index, total, item, threads, connections, progress[index])
+                            }
+                            null
+                        } catch (e: CancellationException) {
+                            throw e
+                        } catch (e: Exception) {
+                            Log.w(SegmentedDownloader.TAG, "item ${index + 1} of $total failed", e)
+                            progress[index].failed = true
+                            if (affectsAllItems(e)) fatal.compareAndSet(null, e)
+                            e
                         }
                     }
                 }.awaitAll()
             } finally {
                 reporter.cancel()
-            }
-            total
+            }.filterNotNull()
+            val error = fatal.get() ?: errors.firstOrNull()
+            if (error != null && errors.size == total) throw error
+            Result(total - errors.size, total + extraction.unavailable, error)
         }
+
+    /** No space left or no access to the folder: downloading more items is pointless. */
+    private fun affectsAllItems(e: Exception): Boolean =
+        e is UserException && (e.messageRes == R.string.err_storage || e.messageRes == R.string.err_folder_write)
 
     private suspend fun downloadItem(
         context: Context,
@@ -84,13 +123,15 @@ object DownloadJob {
         progress: ItemProgress,
     ) {
         progress.label = context.getString(labelFor(item.type))
-        val tmp = File(context.cacheDir, "dl_${index}_${System.nanoTime()}.part")
+        val tmp = File(context.cacheDir, "dl_${index}_${System.nanoTime()}$TEMP_SUFFIX")
         try {
             val serverMime = fetch(context, item, tmp, threads, connections, progress)
+            if (tmp.length() == 0L || SegmentedDownloader.isErrorPage(serverMime)) throw UserException(R.string.err_not_media)
             val mime = normalizeMime(serverMime, item)
             val name = FileNames.name(base, index, total, extensionFor(mime, item))
             progress.label = context.getString(R.string.status_saving, name)
-            save(context, tree, tmp, mime, name)
+            // The folder may have been changed in Settings meanwhile, which drops access to the old one.
+            save(context, AppSettings.validFolder(context) ?: tree, tmp, mime, name)
             progress.finished = true
         } finally {
             tmp.delete()
@@ -109,27 +150,17 @@ object DownloadJob {
         val audio = item.audio
         if (audio == null) {
             progress.expectStreams(1)
-            return SegmentedDownloader.download(
-                item.source.url, dest, threads, item.source.headers, connections, progress.newStream(), progress::onTotal,
-            )
+            return fetchStream(item.source, dest, threads, connections, progress)
         }
         // Separate video and audio streams (DASH): download both at the same time, then merge into one MP4.
         progress.expectStreams(2)
-        val videoTmp = File(context.cacheDir, "v_${System.nanoTime()}.part")
-        val audioTmp = File(context.cacheDir, "a_${System.nanoTime()}.part")
+        val videoTmp = File(context.cacheDir, "v_${System.nanoTime()}$TEMP_SUFFIX")
+        val audioTmp = File(context.cacheDir, "a_${System.nanoTime()}$TEMP_SUFFIX")
         try {
             coroutineScope {
                 listOf(
-                    async {
-                        SegmentedDownloader.download(
-                            item.source.url, videoTmp, threads, item.source.headers, connections, progress.newStream(), progress::onTotal,
-                        )
-                    },
-                    async {
-                        SegmentedDownloader.download(
-                            audio.url, audioTmp, threads, audio.headers, connections, progress.newStream(), progress::onTotal,
-                        )
-                    },
+                    async { fetchStream(item.source, videoTmp, threads, connections, progress) },
+                    async { fetchStream(audio, audioTmp, threads, connections, progress) },
                 ).awaitAll()
             }
             progress.label = context.getString(R.string.status_merging)
@@ -141,15 +172,46 @@ object DownloadJob {
         }
     }
 
+    private suspend fun fetchStream(
+        source: MediaSource,
+        dest: File,
+        threads: Int,
+        connections: Semaphore,
+        progress: ItemProgress,
+    ): String? {
+        if (source.parts.isEmpty()) {
+            return SegmentedDownloader.download(
+                source.url, dest, threads, source.headers, connections, progress.newStream(), progress::onTotal,
+            )
+        }
+        progress.onParts(source.parts.size)
+        SegmentedDownloader.downloadParts(source.parts, dest, threads, source.headers, connections, progress::onPartDone)
+        return null
+    }
+
     /** Thread-safe progress of one item, summed over its streams (video + audio). */
     private class ItemProgress {
         @Volatile var label: String? = null
         @Volatile var finished = false
+        @Volatile var failed = false
         private val streams = CopyOnWriteArrayList<AtomicLong>()
         private val expectedBytes = AtomicLong(0)
         private val reported = AtomicInteger(0)
         @Volatile private var expected = 1
         @Volatile private var sizeUnknown = false
+
+        /** Streams made of many small files have no known size; they count finished files instead. */
+        private val parts = AtomicInteger(0)
+        private val partsDone = AtomicInteger(0)
+
+        fun onParts(n: Int) {
+            sizeUnknown = true
+            parts.addAndGet(n)
+        }
+
+        fun onPartDone() {
+            partsDone.incrementAndGet()
+        }
 
         fun expectStreams(n: Int) {
             expected = n
@@ -169,14 +231,19 @@ object DownloadJob {
 
         val fraction: Float?
             get() {
-                if (finished) return 1f
+                if (finished || failed) return 1f
                 val t = total
-                return if (t > 0) (done.toFloat() / t).coerceAtMost(1f) else null
+                val p = parts.get()
+                return when {
+                    t > 0 -> (done.toFloat() / t).coerceAtMost(1f)
+                    p > 0 -> partsDone.get().toFloat() / p
+                    else -> null
+                }
             }
     }
 
     private fun report(context: Context, items: List<ItemProgress>, onStatus: (String, Float?) -> Unit) {
-        val active = items.firstOrNull { !it.finished && it.label != null } ?: items.lastOrNull { it.label != null }
+        val active = items.firstOrNull { !it.finished && !it.failed && it.label != null } ?: items.lastOrNull { it.label != null }
         val done = items.sumOf { if (it.total > 0) it.done else 0L }
         val len = items.sumOf { it.total.coerceAtLeast(0) }
         val text = buildString {
@@ -199,7 +266,9 @@ object DownloadJob {
             out.use { o -> file.inputStream().use { it.copyTo(o, 256 * 1024) } }
         } catch (e: Exception) {
             runCatching { DocumentsContract.deleteDocument(context.contentResolver, doc) }
-            throw e
+            if (e !is IOException) throw e
+            Log.w(SegmentedDownloader.TAG, "can't save $name", e)
+            throw UserException(R.string.err_storage)
         }
         MediaFolder.realPath(doc)?.let { MediaScannerConnection.scanFile(context, arrayOf(it), arrayOf(mime), null) }
     }

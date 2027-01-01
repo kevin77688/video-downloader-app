@@ -24,6 +24,7 @@ import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
 
 /**
  * Foreground service that runs downloads one after another, so a share from another app keeps
@@ -35,7 +36,8 @@ class DownloadService : Service() {
         private const val CHANNEL_PROGRESS = "progress"
         private const val CHANNEL_RESULT = "result"
         private const val NOTIF_PROGRESS = 1
-        private var resultId = 100
+        /** Starts from the clock so that a restarted process doesn't replace results still showing. */
+        private var resultId = (System.currentTimeMillis() / 1000).toInt()
 
         /** [link] must contain a supported URL (see [Extractors.find]). */
         fun start(context: Context, link: String) {
@@ -70,6 +72,7 @@ class DownloadService : Service() {
         super.onCreate()
         nm = getSystemService(NotificationManager::class.java)
         scope.launch {
+            withContext(Dispatchers.IO) { DownloadJob.deleteLeftovers(this@DownloadService) }
             for (link in queue) {
                 process(link)
                 if (--pending == 0) {
@@ -105,7 +108,7 @@ class DownloadService : Service() {
             val match = Extractors.find(link) ?: throw UserException(R.string.err_unsupported_link)
             val title = getString(R.string.notif_downloading_from, match.platform.displayName)
             var lastNotify = 0L
-            val count = DownloadJob.run(this, match) { message, progress ->
+            val (saved, total, cause) = DownloadJob.run(this, match) { message, progress ->
                 DownloadBus.status.value = DownloadStatus.Working(match.platform, message, progress)
                 val now = SystemClock.elapsedRealtime()
                 if (now - lastNotify > 500) {
@@ -113,11 +116,16 @@ class DownloadService : Service() {
                     nm.notify(NOTIF_PROGRESS, progressNotification(title, message, progress))
                 }
             }
-            DownloadBus.status.value = DownloadStatus.Success(match.platform, count)
+            val error = cause?.userMessage(this)
+            DownloadBus.status.value = DownloadStatus.Success(match.platform, saved, total, error)
             DownloadBus.completed.value++
             notifyResult(
                 getString(R.string.notif_complete),
-                resources.getQuantityString(R.plurals.saved_files, count, count),
+                if (saved < total) {
+                    listOfNotNull(getString(R.string.saved_partly, saved, total), error).joinToString("\n")
+                } else {
+                    resources.getQuantityString(R.plurals.saved_files, saved, saved)
+                },
                 success = true,
             )
         } catch (e: CancellationException) {

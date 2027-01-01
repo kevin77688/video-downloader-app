@@ -10,6 +10,7 @@ enum class Platform(val id: String, val displayName: String, val brandColor: Lon
     BILIBILI("bilibili", "Bilibili", 0xFF00A1D6),
     INSTAGRAM("instagram", "Instagram", 0xFFE1306C),
     FACEBOOK("facebook", "Facebook", 0xFF1877F2),
+    X("twitter", "X", 0xFF536471),
     ;
 
     companion object {

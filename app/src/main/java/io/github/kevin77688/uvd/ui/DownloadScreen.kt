@@ -183,7 +183,11 @@ private fun StatusCard(status: DownloadStatus) {
         }
         is DownloadStatus.Success -> ResultRow(
             icon = R.drawable.ic_check,
-            text = pluralStringResource(R.plurals.saved_files, status.count, status.count),
+            text = if (status.saved < status.total) {
+                listOfNotNull(stringResource(R.string.saved_partly, status.saved, status.total), status.error).joinToString("\n")
+            } else {
+                pluralStringResource(R.plurals.saved_files, status.saved, status.saved)
+            },
             container = colors.primaryContainer,
             content = colors.onPrimaryContainer,
         )

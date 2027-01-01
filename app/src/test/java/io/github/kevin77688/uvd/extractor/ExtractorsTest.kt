@@ -29,6 +29,42 @@ class ExtractorsTest {
     }
 
     @Test
+    fun `threads links without a plain at sign are accepted`() {
+        assertMatch("https://www.threads.com/%40user.name/post/C0de-1", Platform.THREADS, "https://www.threads.com/%40user.name/post/C0de-1")
+        assertMatch("https://www.threads.com/user.name/post/C0de-1", Platform.THREADS, "https://www.threads.com/user.name/post/C0de-1")
+    }
+
+    @Test
+    fun `threads links always use https`() {
+        assertMatch("http://www.threads.com/share/AbC-123", Platform.THREADS, "https://www.threads.com/share/AbC-123")
+    }
+
+    @Test
+    fun `x and twitter post links normalize to one form`() {
+        val canonical = "https://x.com/i/status/1234567890123456789"
+        assertMatch("https://x.com/some_user/status/1234567890123456789?s=19&t=AbC-123", Platform.X, canonical)
+        assertMatch("https://twitter.com/some_user/status/1234567890123456789", Platform.X, canonical)
+        assertMatch("https://www.twitter.com/some_user/statuses/1234567890123456789/", Platform.X, canonical)
+        assertMatch("https://mobile.twitter.com/some_user/status/1234567890123456789/video/1", Platform.X, canonical)
+        assertMatch("https://x.com/some_user/status/1234567890123456789/photo/2", Platform.X, canonical)
+        assertMatch("https://x.com/i/status/1234567890123456789", Platform.X, canonical)
+        assertMatch("https://x.com/i/web/status/1234567890123456789", Platform.X, canonical)
+        assertMatch("看這個x.com/some_user/status/1234567890123456789", Platform.X, canonical)
+    }
+
+    @Test
+    fun `x pages that are not posts are ignored`() {
+        assertNull(Extractors.find("https://x.com/some_user"))
+        assertNull(Extractors.find("https://x.com/home"))
+        assertNull(Extractors.find("https://x.com/search?q=status/123"))
+        assertNull(Extractors.find("https://x.com/i/spaces/1AbCdEfGhIjKl"))
+        assertNull(Extractors.find("https://x.com/some_user/status/"))
+        assertNull(Extractors.find("https://x.com/some_user/status/123abc"))
+        assertNull(Extractors.find("https://netflix.com/some_user/status/123"))
+        assertNull(Extractors.find("https://t.co/AbCdEf"))
+    }
+
+    @Test
     fun `youtube links normalize to watch urls`() {
         val canonical = "https://www.youtube.com/watch?v=dQw4w9WgXcQ"
         assertMatch("https://youtube.com/watch?v=dQw4w9WgXcQ&si=AbCdEfGhIjKlMnOp", Platform.YOUTUBE, canonical)

@@ -62,4 +62,16 @@ class LinkFinderTest {
         assertEquals("AbCdEfGhIjKlMnOp", LinkFinder.queryParam(url, "si"))
         assertNull(LinkFinder.queryParam(url, "list"))
     }
+
+    @Test
+    fun `links pasted right behind each other are separate`() {
+        assertEquals(
+            listOf("https://example.com/post/A1", "https://example.com/post/B2"),
+            LinkFinder.urls("https://example.com/post/A1https://example.com/post/B2"),
+        )
+        assertEquals(
+            listOf("https://example.com/?u=https%3A%2F%2Fexample.org%2Fa"),
+            LinkFinder.urls("https://example.com/?u=https%3A%2F%2Fexample.org%2Fa"),
+        )
+    }
 }

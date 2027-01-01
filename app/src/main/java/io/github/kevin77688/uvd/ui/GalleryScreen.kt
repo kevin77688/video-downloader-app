@@ -47,13 +47,13 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
-import androidx.compose.ui.graphics.ImageBitmap
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
@@ -68,6 +68,7 @@ import io.github.kevin77688.uvd.extractor.Extractors
 import io.github.kevin77688.uvd.extractor.Platform
 import io.github.kevin77688.uvd.storage.MediaFolder
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 
 private enum class GallerySort(val label: Int) {
@@ -84,6 +85,7 @@ private const val FILTER_OTHER = "other"
 fun GalleryScreen(folder: Uri?, onChooseFolder: () -> Unit) {
     val context = LocalContext.current
     val completed by DownloadBus.completed.collectAsState()
+    val scope = rememberCoroutineScope()
     var reload by remember { mutableIntStateOf(0) }
     var toDelete by remember { mutableStateOf<MediaFolder.Entry?>(null) }
     var filter by rememberSaveable { mutableStateOf(FILTER_ALL) }
@@ -174,16 +176,20 @@ fun GalleryScreen(folder: Uri?, onChooseFolder: () -> Unit) {
             text = { Text(stringResource(R.string.delete_body, entry.name)) },
             confirmButton = {
                 TextButton(onClick = {
-                    runCatching { MediaFolder.delete(context, entry.uri) }
-                        .onFailure { Toast.makeText(context, R.string.msg_delete_failed, Toast.LENGTH_SHORT).show() }
                     toDelete = null
-                    reload++
+                    scope.launch {
+                        withContext(Dispatchers.IO) { runCatching { MediaFolder.delete(context, entry.uri) } }
+                            .onFailure { Toast.makeText(context, R.string.msg_delete_failed, Toast.LENGTH_SHORT).show() }
+                        reload++
+                    }
                 }) { Text(stringResource(R.string.action_delete)) }
             },
             dismissButton = { TextButton(onClick = { toDelete = null }) { Text(stringResource(R.string.action_cancel)) } },
         )
     }
 }
+
+private const val THUMB_PX = 320
 
 private fun matches(entry: MediaFolder.Entry, filter: String): Boolean = when (filter) {
     FILTER_ALL -> true
@@ -275,11 +281,9 @@ private fun MediaGrid(
 @Composable
 private fun Thumbnail(entry: MediaFolder.Entry, showBadge: Boolean, onClick: () -> Unit, onDelete: () -> Unit) {
     val context = LocalContext.current
-    val bitmap by produceState<ImageBitmap?>(null, entry.uri) {
-        value = if (entry.isAudio) {
-            null
-        } else {
-            withContext(Dispatchers.IO) { Thumbs.load(context, entry.uri, entry.isVideo, 320)?.asImageBitmap() }
+    val bitmap by produceState(remember(entry.uri) { Thumbs.cached(entry.uri, THUMB_PX)?.asImageBitmap() }, entry.uri) {
+        if (value == null && !entry.isAudio) {
+            value = withContext(Thumbs.dispatcher) { Thumbs.load(context, entry.uri, entry.isVideo, THUMB_PX)?.asImageBitmap() }
         }
     }
     Box(

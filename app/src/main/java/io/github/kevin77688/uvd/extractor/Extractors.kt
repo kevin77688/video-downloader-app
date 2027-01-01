@@ -4,6 +4,7 @@ import io.github.kevin77688.uvd.extractor.bilibili.BilibiliExtractor
 import io.github.kevin77688.uvd.extractor.facebook.FacebookExtractor
 import io.github.kevin77688.uvd.extractor.instagram.InstagramExtractor
 import io.github.kevin77688.uvd.extractor.threads.ThreadsExtractor
+import io.github.kevin77688.uvd.extractor.x.XExtractor
 import io.github.kevin77688.uvd.extractor.youtube.YouTubeExtractor
 
 /** Registry of every supported site. Order matters only when two extractors accept the same URL. */
@@ -14,6 +15,7 @@ object Extractors {
         BilibiliExtractor,
         InstagramExtractor,
         FacebookExtractor,
+        XExtractor,
     )
 
     val platforms: List<Platform> get() = all.map { it.platform }.distinct()

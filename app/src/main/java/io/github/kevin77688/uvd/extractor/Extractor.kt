@@ -2,8 +2,15 @@ package io.github.kevin77688.uvd.extractor
 
 enum class MediaType { IMAGE, VIDEO, AUDIO }
 
-/** One HTTP resource plus any headers the CDN insists on (e.g. Referer). */
-data class MediaSource(val url: String, val headers: Map<String, String> = emptyMap())
+/**
+ * One HTTP resource plus any headers the CDN insists on (e.g. Referer). When [parts] is set, the
+ * media is the concatenation of those URLs instead (an HLS stream) and [url] is only its playlist.
+ */
+data class MediaSource(
+    val url: String,
+    val headers: Map<String, String> = emptyMap(),
+    val parts: List<String> = emptyList(),
+)
 
 /**
  * One file to save.
@@ -17,8 +24,11 @@ data class MediaItem(
     val extension: String? = null,
 )
 
-/** Result of reading one link: everything downloadable behind it, in display order. */
-data class Extraction(val platform: Platform, val title: String?, val items: List<MediaItem>)
+/**
+ * Result of reading one link: everything downloadable behind it, in display order.
+ * [unavailable] counts further items the site lists but doesn't hand out (for example geo-blocked).
+ */
+data class Extraction(val platform: Platform, val title: String?, val items: List<MediaItem>, val unavailable: Int = 0)
 
 /**
  * Reads one site. Implementations live in `extractor/<platform>/` and nothing else in the app

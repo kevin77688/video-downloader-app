@@ -29,6 +29,7 @@ object InstagramExtractor : Extractor {
     override val platform = Platform.INSTAGRAM
 
     private const val TAG = "UVD"
+    private const val MEDIA_TYPE_VIDEO = 2
     private const val MEDIA_TYPE_CAROUSEL = 8
 
     /** `/p/CODE`, `/reel/CODE`, `/reels/CODE`, `/tv/CODE`, optionally after a username. */
@@ -81,10 +82,26 @@ object InstagramExtractor : Extractor {
             collect(root, code, candidates)
         }
         return candidates
-            .filterNot { it.optInt("media_type") == MEDIA_TYPE_CAROUSEL && (it.optJSONArray("carousel_media")?.length() ?: 0) == 0 }
+            .filterNot(::isStub)
             .maxByOrNull { mediaItems(it).size }
             ?.takeIf { mediaItems(it).isNotEmpty() }
     }
+
+    /** A carousel without items, or a video without its file: only the cover image would be saved. */
+    private fun isStub(post: JSONObject): Boolean {
+        val carousel = post.optJSONArray("carousel_media")
+        if (carousel != null && carousel.length() > 0) {
+            return (0 until carousel.length()).any { i -> carousel.optJSONObject(i)?.let(::isStub) == true }
+        }
+        return when (post.optInt("media_type")) {
+            MEDIA_TYPE_CAROUSEL -> true
+            MEDIA_TYPE_VIDEO -> videoUrl(post) == null
+            else -> false
+        }
+    }
+
+    private fun videoUrl(node: JSONObject): String? =
+        node.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url")?.takeIf { it.startsWith("http") }
 
     private val scriptRegex = Regex("""<script type="application/json"[^>]*>(.*?)</script>""", RegexOption.DOT_MATCHES_ALL)
 
@@ -109,9 +126,9 @@ object InstagramExtractor : Extractor {
             listOf(post)
         }
         return nodes.mapNotNull { node ->
-            val video = node.optJSONArray("video_versions")?.optJSONObject(0)?.optString("url").orEmpty()
+            val video = videoUrl(node)
             when {
-                video.isNotEmpty() -> MediaItem(MediaType.VIDEO, MediaSource(video), extension = "mp4")
+                video != null -> MediaItem(MediaType.VIDEO, MediaSource(video), extension = "mp4")
                 else -> bestImage(node)?.let { MediaItem(MediaType.IMAGE, MediaSource(it), extension = "jpg") }
             }
         }

@@ -1,12 +1,14 @@
 package io.github.kevin77688.uvd.download
 
+import android.util.Log
+import io.github.kevin77688.uvd.R
 import io.github.kevin77688.uvd.core.Http
 import io.github.kevin77688.uvd.core.HttpStatusException
-
-import android.util.Log
+import io.github.kevin77688.uvd.core.UserException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.ensureActive
@@ -15,10 +17,13 @@ import kotlinx.coroutines.sync.withPermit
 import kotlinx.coroutines.withContext
 import java.io.File
 import java.io.IOException
+import java.io.InputStream
 import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.ConcurrentLinkedQueue
+import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.coroutines.CoroutineContext
 
 /**
  * IDM-style multi-connection downloader.
@@ -30,10 +35,12 @@ import java.util.concurrent.atomic.AtomicLong
  *
  * Stability first:
  * - A chunk resumes from its last written byte with HTTP Range after any I/O error
- *   (exponential backoff; the retry budget resets whenever bytes arrive).
+ *   (exponential backoff; the retry budget resets whenever bytes arrive). Lost connections get
+ *   [OFFLINE_BUDGET_MS] so that a Wi-Fi/mobile handover or a tunnel doesn't throw the file away.
  * - Each HTTP request asks for at most [MAX_CHUNK_BYTES]; video CDNs throttle or cut long
  *   ranges, and short requests make resuming cheap.
- * - Servers without Range support fall back to a single stream, retried from scratch.
+ * - Servers without Range support, or that stop honouring it midway, fall back to a single
+ *   stream, retried from scratch.
  * - The final file size is verified against the server's reported length.
  */
 object SegmentedDownloader {
@@ -44,7 +51,16 @@ object SegmentedDownloader {
     /** Aim for a few chunks per connection so the queue balances well. */
     private const val CHUNKS_PER_CONNECTION = 4
     private const val BUFFER = 64 * 1024
+    /** How long one chunk may go without receiving a byte before the download gives up. */
+    private const val OFFLINE_BUDGET_MS = 150_000L
+    private const val MAX_RANGE_IGNORED = 2
     const val TAG = "UVD"
+    /** Ending of every temporary file, so that leftovers can be recognized. */
+    const val TEMP_SUFFIX = ".part"
+    private const val ID3_HEADER = 10
+
+    /** The answer is not the requested part: the whole file (200), or a part starting elsewhere. */
+    private class RangeIgnoredException(got: String) : IOException("Range request answered with $got")
 
     private class Probe(val total: Long, val rangeSupported: Boolean, val mime: String?)
 
@@ -67,43 +83,76 @@ object SegmentedDownloader {
         onTotal(probe.total)
         val start = done.get()
         val startedAt = System.nanoTime()
-        if (probe.rangeSupported && probe.total > 0) {
-            RandomAccessFile(dest, "rw").use { it.setLength(probe.total) }
-            val workers = threads.coerceIn(MIN_THREADS, MAX_THREADS)
-            val chunkSize = (probe.total / (workers * CHUNKS_PER_CONNECTION)).coerceIn(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
-            val queue = ConcurrentLinkedQueue<LongRange>()
-            var pos = 0L
-            while (pos < probe.total) {
-                val end = minOf(probe.total, pos + chunkSize) - 1
-                queue.add(pos..end)
-                pos = end + 1
-            }
-            val n = workers.coerceAtMost(queue.size)
-            Log.i(TAG, "segmented download: ${probe.total} bytes, ${queue.size} chunks, $n connections")
-            (0 until n).map {
-                async {
-                    while (true) {
-                        val chunk = queue.poll() ?: break
-                        downloadChunk(url, headers, dest, chunk, done, connections)
-                    }
-                }
-            }.awaitAll()
+        var mime = probe.mime
+        val complete = probe.rangeSupported && probe.total > 0 && try {
+            downloadChunks(url, headers, dest, probe.total, threads, done, connections)
             // The file was pre-allocated, so verify the bytes actually received instead of its length.
             val received = done.get() - start
             if (received != probe.total || dest.length() != probe.total) {
                 throw IOException("Incomplete download: $received of ${probe.total} bytes")
             }
-        } else {
+            true
+        } catch (_: RangeIgnoredException) {
+            false
+        }
+        if (!complete) {
             Log.i(TAG, "single-stream download (range unsupported), ${probe.total} bytes")
             Http.retrying {
                 done.set(start)
-                connections.limit { downloadWhole(url, headers, dest, done) }
+                mime = connections.limit { downloadWhole(url, headers, dest, done, currentCoroutineContext()) }
+                if (probe.total > 0 && dest.length() != probe.total) {
+                    throw IOException("Incomplete download: ${dest.length()} of ${probe.total} bytes")
+                }
             }
         }
         val seconds = (System.nanoTime() - startedAt) / 1e9
         val bytes = done.get() - start
         Log.i(TAG, String.format(Locale.US, "downloaded %d bytes in %.1f s (%.1f MB/s)", bytes, seconds, bytes / 1048576.0 / seconds.coerceAtLeast(0.001)))
-        probe.mime
+        mime
+    }
+
+    /** Some servers answer 200 with a login or error page instead of the file. */
+    fun isErrorPage(mime: String?): Boolean =
+        mime != null && (mime.startsWith("text/") || mime == "application/json" || mime == "application/xml")
+
+    /** Returns (or throws) only after every worker has stopped, so a caller may safely reuse [dest]. */
+    private suspend fun downloadChunks(
+        url: String,
+        headers: Map<String, String>,
+        dest: File,
+        total: Long,
+        threads: Int,
+        done: AtomicLong,
+        connections: Semaphore?,
+    ) = coroutineScope {
+        writing { RandomAccessFile(dest, "rw").use { it.setLength(total) } }
+        val workers = threads.coerceIn(MIN_THREADS, MAX_THREADS)
+        val chunkSize = (total / (workers * CHUNKS_PER_CONNECTION)).coerceIn(MIN_CHUNK_BYTES, MAX_CHUNK_BYTES)
+        val queue = ConcurrentLinkedQueue<LongRange>()
+        var pos = 0L
+        while (pos < total) {
+            val end = minOf(total, pos + chunkSize) - 1
+            queue.add(pos..end)
+            pos = end + 1
+        }
+        val n = workers.coerceAtMost(queue.size)
+        Log.i(TAG, "segmented download: $total bytes, ${queue.size} chunks, $n connections")
+        (0 until n).map {
+            async {
+                while (true) {
+                    val chunk = queue.poll() ?: break
+                    downloadChunk(url, headers, dest, total, chunk, done, connections)
+                }
+            }
+        }.awaitAll()
+    }
+
+    /** Local write failures are not network errors: report them at once instead of retrying. */
+    private inline fun <T> writing(block: () -> T): T = try {
+        block()
+    } catch (e: IOException) {
+        Log.w(TAG, "can't write the temporary file", e)
+        throw UserException(R.string.err_storage)
     }
 
     private suspend inline fun <T> Semaphore?.limit(block: () -> T): T = if (this == null) block() else withPermit(block)
@@ -117,6 +166,8 @@ object SegmentedDownloader {
             val mime = conn.contentType?.substringBefore(';')?.trim()
             return when (val status = conn.responseCode) {
                 206 -> {
+                    // Read the single byte so that the connection can be reused for the first chunk.
+                    conn.inputStream.use { it.read() }
                     val total = conn.getHeaderField("Content-Range")?.substringAfterLast('/')?.toLongOrNull() ?: -1L
                     Probe(total, total > 0, mime)
                 }
@@ -133,24 +184,119 @@ object SegmentedDownloader {
         url: String,
         headers: Map<String, String>,
         dest: File,
+        total: Long,
         chunk: LongRange,
         done: AtomicLong,
         connections: Semaphore?,
     ) {
         var pos = chunk.first
-        var attempt = 0
-        while (pos <= chunk.last) {
-            currentCoroutineContext().ensureActive()
+        val retry = Retry()
+        while (true) {
+            val from = pos
             try {
-                connections.limit { pos = readRange(url, headers, dest, pos, chunk.last, done) { attempt = 0 } }
-                if (pos <= chunk.last) throw IOException("Connection closed early")
+                connections.limit { pos = readRange(url, headers, dest, total, from, chunk.last, done, currentCoroutineContext()) }
+                if (pos > chunk.last) return
+                if (pos == from) throw IOException("Connection closed early")
+                // Cut off after some bytes: resume right away with a fresh retry budget.
+                retry.reset()
             } catch (e: IOException) {
-                Log.w(TAG, "chunk ${chunk.first}-${chunk.last} at $pos: $e (attempt ${attempt + 1})")
-                if (e is HttpStatusException && !e.retryable) throw e
-                if (++attempt > Http.MAX_RETRIES) throw e
-                delay(Http.backoffMs(attempt))
+                retry.waitOrThrow(e, "chunk ${chunk.first}-${chunk.last} at $pos")
             }
         }
+    }
+
+    /** Decides how long one chunk or part keeps trying without receiving anything. */
+    private class Retry {
+        private var attempt = 0
+        private var lastProgress = System.nanoTime()
+
+        fun reset() {
+            attempt = 0
+            lastProgress = System.nanoTime()
+        }
+
+        suspend fun waitOrThrow(e: IOException, what: String) {
+            attempt++
+            Log.w(TAG, "$what: $e (attempt $attempt)")
+            val giveUp = when (e) {
+                is HttpStatusException -> !e.retryable || attempt > Http.MAX_RETRIES
+                is RangeIgnoredException -> attempt > MAX_RANGE_IGNORED
+                else -> attempt > Http.MAX_RETRIES && (System.nanoTime() - lastProgress) / 1_000_000 > OFFLINE_BUDGET_MS
+            }
+            if (giveUp) throw e
+            delay(Http.backoffMs(attempt))
+        }
+    }
+
+    /**
+     * Downloads [urls] (the parts of an HLS stream) in parallel and joins them in order into [dest].
+     * Parts are small and have no known size, so a failed one starts over. [onPart] is called per part.
+     */
+    suspend fun downloadParts(
+        urls: List<String>,
+        dest: File,
+        threads: Int,
+        headers: Map<String, String> = emptyMap(),
+        connections: Semaphore? = null,
+        onPart: () -> Unit = {},
+    ) = withContext(Dispatchers.IO) {
+        val files = urls.indices.map { File(dest.parentFile, "${dest.name}.$it$TEMP_SUFFIX") }
+        val next = AtomicInteger(0)
+        val startedAt = System.nanoTime()
+        try {
+            coroutineScope {
+                List(threads.coerceIn(MIN_THREADS, MAX_THREADS).coerceAtMost(urls.size)) {
+                    async {
+                        while (true) {
+                            val i = next.getAndIncrement()
+                            if (i >= urls.size) break
+                            downloadPart(urls[i], headers, files[i], connections, "part ${i + 1}/${urls.size}")
+                            onPart()
+                        }
+                    }
+                }.awaitAll()
+            }
+            writing {
+                dest.outputStream().use { out ->
+                    for (file in files) {
+                        ensureActive()
+                        file.inputStream().buffered(BUFFER).use { input ->
+                            skipId3(input)
+                            input.copyTo(out, BUFFER)
+                        }
+                        file.delete()
+                    }
+                }
+            }
+            Log.i(TAG, "downloaded ${urls.size} parts, ${dest.length()} bytes in ${(System.nanoTime() - startedAt) / 1_000_000} ms")
+        } finally {
+            files.forEach { it.delete() }
+        }
+    }
+
+    private suspend fun downloadPart(url: String, headers: Map<String, String>, file: File, connections: Semaphore?, what: String) {
+        val retry = Retry()
+        while (true) {
+            try {
+                connections.limit { downloadWhole(url, headers, file, AtomicLong(0), currentCoroutineContext()) }
+                if (file.length() == 0L) throw IOException("Empty part")
+                return
+            } catch (e: IOException) {
+                retry.waitOrThrow(e, what)
+            }
+        }
+    }
+
+    /** Audio-only HLS parts start with an ID3 tag (a timestamp) that would break the joined stream. */
+    private fun skipId3(input: InputStream) {
+        input.mark(ID3_HEADER)
+        val header = ByteArray(ID3_HEADER)
+        var n = 0
+        while (n < header.size) n += input.read(header, n, header.size - n).also { if (it < 0) return input.reset() }
+        if (header[0] != 'I'.code.toByte() || header[1] != 'D'.code.toByte() || header[2] != '3'.code.toByte()) return input.reset()
+        // The tag's size is stored as four 7-bit bytes.
+        var left = (6..9).fold(0L) { size, i -> (size shl 7) or (header[i].toLong() and 0x7F) }
+        while (left > 0) left -= input.skip(left).also { if (it <= 0) return }
     }
 
     /** One Range request for [from]..[to]; returns the next position to fetch (> [to] when complete). */
@@ -158,10 +304,11 @@ object SegmentedDownloader {
         url: String,
         headers: Map<String, String>,
         dest: File,
+        total: Long,
         from: Long,
         to: Long,
         done: AtomicLong,
-        onBytes: () -> Unit,
+        job: CoroutineContext,
     ): Long {
         var pos = from
         val conn = Http.open(url, headers).apply {
@@ -170,50 +317,59 @@ object SegmentedDownloader {
         }
         try {
             val status = conn.responseCode
+            if (status == 200) throw RangeIgnoredException("the whole file")
             if (status != 206) throw HttpStatusException(status)
-            RandomAccessFile(dest, "rw").use { raf ->
-                raf.seek(pos)
+            val start = conn.getHeaderField("Content-Range")?.substringAfter("bytes", "")?.substringBefore('-')?.trim()?.toLongOrNull()
+            if (start != null && start != from) throw RangeIgnoredException("byte $start instead of $from")
+            // The system may clear the cache directory; opening the file again would leave holes in it.
+            if (dest.length() != total) throw UserException(R.string.err_storage)
+            writing { RandomAccessFile(dest, "rw").apply { seek(pos) } }.use { raf ->
                 conn.inputStream.use { input ->
                     val buf = ByteArray(BUFFER)
                     while (pos <= to) {
+                        job.ensureActive()
                         val want = minOf(buf.size.toLong(), to - pos + 1).toInt()
                         val n = input.read(buf, 0, want)
                         if (n < 0) break
-                        raf.write(buf, 0, n)
+                        writing { raf.write(buf, 0, n) }
                         pos += n
                         done.addAndGet(n.toLong())
-                        onBytes()
                     }
                 }
             }
         } catch (e: IOException) {
             // Keep the progress made so far: the caller resumes from the returned position.
-            if (pos > from) return pos
-            throw e
+            if (pos == from) throw e
+            Log.w(TAG, "range $from-$to interrupted at $pos: $e")
         } finally {
             conn.disconnect()
         }
         return pos
     }
 
-    private fun downloadWhole(url: String, headers: Map<String, String>, dest: File, done: AtomicLong) {
+    /** Downloads [url] in one request and returns its MIME type. */
+    private fun downloadWhole(url: String, headers: Map<String, String>, dest: File, done: AtomicLong, job: CoroutineContext): String? {
         val conn = Http.open(url, headers).apply { setRequestProperty("Accept-Encoding", "identity") }
         try {
             val status = conn.responseCode
             if (status != 200) throw HttpStatusException(status)
+            val mime = conn.contentType?.substringBefore(';')?.trim()
+            if (isErrorPage(mime)) throw UserException(R.string.err_not_media)
             conn.inputStream.use { input ->
-                dest.outputStream().use { out ->
+                writing { dest.outputStream() }.use { out ->
                     val buf = ByteArray(BUFFER)
                     while (true) {
+                        job.ensureActive()
                         val n = input.read(buf)
                         if (n < 0) break
-                        out.write(buf, 0, n)
+                        writing { out.write(buf, 0, n) }
                         done.addAndGet(n.toLong())
                     }
                 }
             }
             val expected = conn.contentLengthLong
             if (expected > 0 && dest.length() != expected) throw IOException("Incomplete download")
+            return mime
         } finally {
             conn.disconnect()
         }

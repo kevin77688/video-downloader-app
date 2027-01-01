@@ -48,6 +48,15 @@ object MediaFolder {
         } ?: throw UserException(R.string.err_folder_write)
     }
 
+    /** Whether the folder is still there; the access grant outlives a folder deleted by a file manager. */
+    fun exists(context: Context, tree: Uri): Boolean {
+        val doc = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+        val projection = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID)
+        return runCatching {
+            context.contentResolver.query(doc, projection, null, null, null)?.use { it.moveToFirst() }
+        }.getOrNull() == true
+    }
+
     fun list(context: Context, tree: Uri): List<Entry> {
         val treeId = DocumentsContract.getTreeDocumentId(tree)
         val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, treeId)

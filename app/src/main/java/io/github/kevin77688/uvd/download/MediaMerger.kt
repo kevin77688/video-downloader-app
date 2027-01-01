@@ -13,6 +13,7 @@ import java.nio.ByteBuffer
 /**
  * Combines a video-only file and an audio-only file (DASH-style sites) into one MP4 by copying the
  * compressed samples — no re-encoding, no FFmpeg; just the platform's MediaExtractor/MediaMuxer.
+ * The inputs may also be the joined parts of an HLS stream (MPEG-TS video, ADTS audio).
  * Supports what MP4 muxing supports on Android: H.264/H.265 (+AV1 on Android 14+) with AAC audio.
  */
 object MediaMerger {

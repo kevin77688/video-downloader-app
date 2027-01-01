@@ -30,6 +30,7 @@
 - [x] 圖庫平台篩選與排序
 - [x] README（英／繁中）、LICENSE、Dependabot、CI、tag 觸發的 Release workflow
 - [x] YouTube extractor（NewPipeExtractor）＋影音合併（MediaMuxer）— 實機：1080p60 h264＋aac，ffprobe／完整解碼無誤
+- [x] YouTube HTTP 403（2027-01-01）：見下方「YouTube 403 與 HLS」
 - [x] Bilibili extractor（b23.tv 短網址、DASH 影音分離）— 實機：網頁路徑回 412，改走公開 API（WBI 簽章）成功；
   未登入只拿到 480p（API 列出最高 112）。412／`/zh-Hans/` 轉址／480p 可能與測試時的網路出口 IP 有關，尚未在其他網路驗證
 - [x] 平行下載：共用分段佇列、影音同時下載、多項目同時下載（最多 4 個），整個工作共用連線上限（預設 8）。
@@ -40,7 +41,13 @@
 - [x] Facebook extractor（影片、Reels）：影片頁內嵌 `browser_native_hd_url`／`sd_url`（後接影片 `id`），取 HD 否則 SD。實機驗證 720p VP9＋AAC
 - [ ] Instagram／Facebook 分享按鈕連結（`instagram.com/share/…`、`fb.watch/…`、`facebook.com/share/v|r/…`）實機驗證——需使用者提供連結
 - [ ] 嘗試更多平台：條件為不需新依賴、未登入可用、`accept()` 能離線以網域辨識，且在 release APK 實機驗證通過才加入
-  （候選：NewPipe 其他服務；X/Twitter、Reddit、Instagram、TikTok 等需先由使用者提供公開測試連結）
+  （候選：NewPipe 其他服務；Reddit、TikTok 等需先由使用者提供公開測試連結）
+- [x] X（Twitter）extractor（2027-01-01）：訪客 token（`guest/activate.json`）＋網頁版 GraphQL `TweetResultByRestId`，不需登入。
+  影片取 `video/mp4` 中 bitrate 最高者，圖片用 `name=orig`；自己沒有媒體時才取引用貼文的媒體。
+  `Platform.id` 為 `twitter`（`x` 太容易與無關檔名 `x_*.jpg` 混淆）。
+  `cdn.syndication.twimg.com` 已回 403，不使用；舊式投票影片卡片（`.vmap`）不支援。查詢 ID 失效時回 404，只需更新 `XExtractor`
+- [x] Threads 引用貼文（`share_info.quoted_post`）與轉發連結（301 到原貼文，代碼不同）的媒體（2027-01-01）
+- [ ] Threads `/share/<id>` 短網址：2027-01-01 測試用的舊連結都回 200「連結失效」頁，與亂編的 id 相同；需用新產生的分享連結確認
 
 ---
 
@@ -130,7 +137,7 @@
 3. **解析** `<script type="application/json">` 區塊，遞迴找 `code == <code>` 且含 `media_type` 的物件（頁面也有回覆與推薦貼文，一定要比對 code）
 4. **媒體**：
    - `media_type`：1 = 圖片、2 = 影片、8 = 輪播（看 `carousel_media[]`）、19 = 純文字（沒有可下載的媒體）
-   - 影片：`video_versions[0].url`（type 101，實測 1280×720 原始畫質）
+   - 影片：`video_versions[0].url`（type 101，實測為 H.264 720p；1080p 只有 VP9 DASH，暫不使用）
    - 圖片：`image_versions2.candidates` 中 `width*height` 最大者（實測拿到原始解析度 1029×801）
    - CDN 網址（`scontent-*.cdninstagram.com`）直接 GET 即可下載，不需要 cookie
 5. `taken_at` 為貼文發布時間（Unix 秒），目前檔名不使用
@@ -147,10 +154,21 @@
 ## 分段下載設計（`SegmentedDownloader`）
 - 先送 `Range: bytes=0-0` 探測：回 206 → 取得總大小並分段；回 200 → 退回單線下載
 - 段數 = min(設定值, 檔案大小 / 512 KB)，小檔不會被切太碎
-- 每段各自 `Range: bytes=pos-end` 寫入暫存檔（`RandomAccessFile` 定位寫入）；I/O 失敗時從已寫到的位置續傳，指數退避（1/2/4/8 秒），連續失敗 5 次才放棄，只要有收到資料重試次數就歸零
+- 每段各自 `Range: bytes=pos-end` 寫入暫存檔（`RandomAccessFile` 定位寫入）；I/O 失敗時從已寫到的位置續傳，指數退避（1/2/4/8 秒），只要有收到資料重試次數就歸零。
+  放棄條件：斷線類錯誤連續失敗 5 次**且** 150 秒沒有進度；可重試的 HTTP 錯誤連續 5 次；伺服器中途不再支援 Range 時重試 2 次後退回單線下載，並核對大小與 MIME
 - 4xx（408/429 除外）視為永久錯誤，不重試
 - 完成後核對實際收到的位元組數（不是預先配置的檔案長度），再複製到 SAF 資料夾，最後觸發 MediaScanner
 - 實機驗證：1.28 MB 影片分 2 段，MD5 與單線下載完全一致
+
+## YouTube 403 與 HLS
+- 原因：YouTube 自 2026-09 起對 VISIONOS client 的檔案網址要求 PO token（NewPipe issue 13824，上游尚無正式修正）。
+  沒有 token 時，多數網址只有前 1 MB 回 206，之後的 Range 一律 403；重試、等待、減少連線數都無效，重新解析也只是偶爾成功
+- 做法：同一份回應附的 HLS 串流不受影響。`YouTubeExtractor` 優先取 HLS 的最高畫質 H.264 變體＋原始音軌（`YT-EXT-XTAGS` 解 base64 含 `original`），
+  沒有 HLS 才用檔案網址。不偽造 PO token，也不靠反覆解析碰運氣
+- `HlsPlaylist` 只支援已結束、未加密的串流；直播中、加密、`EXT-X-MAP`、`BYTERANGE`、`DISCONTINUITY` 一律回 null 改走檔案網址
+- `SegmentedDownloader.downloadParts`：各分段平行下載後依序接成一個檔（影像 MPEG-TS、聲音 ADTS，去掉每段開頭的 ID3），再由 `MediaMerger` 合併；
+  分段沒有大小資訊，所以進度以分段數計算
+- 之後若 HLS 也被要求 token，會再次出現 403；先看上游 NewPipeExtractor 是否已有修正
 
 ## 實作紀錄
 - 版本：AGP 9.5.1（內建 Kotlin）、Kotlin Compose plugin 2.4.21、Gradle 9.9.2、Compose BOM 2026.11.01、activity-compose 1.13.0

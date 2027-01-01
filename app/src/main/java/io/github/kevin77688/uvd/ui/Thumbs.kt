@@ -6,6 +6,7 @@ import android.graphics.ImageDecoder
 import android.media.MediaMetadataRetriever
 import android.net.Uri
 import android.util.LruCache
+import kotlinx.coroutines.Dispatchers
 
 /** Tiny thumbnail loader (no image library) with an in-memory LRU cache. Call off the main thread. */
 object Thumbs {
@@ -13,8 +14,16 @@ object Thumbs {
         override fun sizeOf(key: String, value: Bitmap) = value.allocationByteCount
     }
 
+    /** Decoding can't be interrupted, so keep a fast scroll from taking every IO thread. */
+    val dispatcher = Dispatchers.IO.limitedParallelism(4)
+
+    private fun key(uri: Uri, sizePx: Int) = "$uri@$sizePx"
+
+    /** The thumbnail if it is already in memory; cheap enough for the main thread. */
+    fun cached(uri: Uri, sizePx: Int): Bitmap? = cache.get(key(uri, sizePx))
+
     fun load(context: Context, uri: Uri, isVideo: Boolean, sizePx: Int): Bitmap? {
-        val key = "$uri@$sizePx"
+        val key = key(uri, sizePx)
         cache.get(key)?.let { return it }
         val bitmap = runCatching {
             if (isVideo) videoFrame(context, uri, sizePx) else image(context, uri, sizePx)

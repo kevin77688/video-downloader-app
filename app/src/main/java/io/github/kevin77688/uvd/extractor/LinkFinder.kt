@@ -3,11 +3,13 @@ package io.github.kevin77688.uvd.extractor
 /**
  * Site-agnostic URL helpers. Share texts often wrap the link in prose and CJK punctuation,
  * e.g. "标题（作者） https://b23.tv/abc", so URLs are cut at the first non-URL character.
+ * A link pasted right behind another one ("https://a/1https://b/2") counts as two.
  */
 object LinkFinder {
     private const val URL_CHARS = """[A-Za-z0-9\-._~:/?#\[\]@!$&'()*+,;=%]"""
-    private val withScheme = Regex("""https?://$URL_CHARS+""", RegexOption.IGNORE_CASE)
-    private val withoutScheme = Regex("""(?<![\w@.])(?:[a-z0-9-]+\.)+[a-z]{2,}/$URL_CHARS*""", RegexOption.IGNORE_CASE)
+    private val withScheme = Regex("""https?://(?:(?!https?://)$URL_CHARS)+""", RegexOption.IGNORE_CASE)
+    // No \w in the lookbehind: on Android it also matches CJK letters, which often touch the link.
+    private val withoutScheme = Regex("""(?<![A-Za-z0-9_@.])(?:[a-z0-9-]+\.)+[a-z]{2,}/$URL_CHARS*""", RegexOption.IGNORE_CASE)
     private const val TRAILING = ".,;:!?'\"*"
 
     /** Every URL in [text], in order. Falls back to scheme-less links ("youtu.be/x") when there are none. */

@@ -1,6 +1,7 @@
 package io.github.kevin77688.uvd
 
 import android.app.Activity
+import android.app.NotificationManager
 import android.content.Intent
 import android.os.Bundle
 import android.widget.Toast
@@ -12,7 +13,7 @@ import io.github.kevin77688.uvd.settings.AppSettings
 class ShareActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val text = intent?.getStringExtra(Intent.EXTRA_TEXT) ?: intent?.dataString
+        val text = intent?.getCharSequenceExtra(Intent.EXTRA_TEXT) ?: intent?.dataString
         val match = Extractors.find(text)
         when {
             match == null ->
@@ -27,7 +28,10 @@ class ShareActivity : Activity() {
                 )
             else -> {
                 DownloadService.start(this, match.url)
-                Toast.makeText(this, getString(R.string.toast_downloading, match.platform.displayName), Toast.LENGTH_SHORT).show()
+                // With notifications off the system also hides toasts from a background service, so say it now.
+                val notified = getSystemService(NotificationManager::class.java).areNotificationsEnabled()
+                val message = if (notified) R.string.toast_downloading else R.string.toast_downloading_silent
+                Toast.makeText(this, getString(message, match.platform.displayName), if (notified) Toast.LENGTH_SHORT else Toast.LENGTH_LONG).show()
             }
         }
         finish()

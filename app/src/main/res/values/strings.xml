@@ -41,6 +41,7 @@
     <string name="msg_delete_failed">Couldn\'t delete file</string>
     <string name="toast_no_supported_link">No supported link found</string>
     <string name="toast_downloading">Downloading from %1$s…</string>
+    <string name="toast_downloading_silent">Downloading from %1$s… Notifications are off, so open the app to see the result.</string>
 
     <!-- Download progress -->
     <string name="status_preparing">Preparing download…</string>
@@ -55,6 +56,7 @@
         <item quantity="one">Saved %1$d file</item>
         <item quantity="other">Saved %1$d files</item>
     </plurals>
+    <string name="saved_partly" tools:ignore="PluralsCandidate">Saved %1$d of %2$d files; the rest couldn\'t be downloaded</string>
 
     <!-- Notifications -->
     <string name="channel_progress">Download progress</string>
@@ -68,8 +70,12 @@
     <string name="err_http">Server returned HTTP %1$d</string>
     <string name="err_offline">No internet connection</string>
     <string name="err_timeout">The server took too long to respond. Try again.</string>
+    <string name="err_network">The connection was interrupted. Try again.</string>
+    <string name="err_too_many_requests">The site is limiting requests right now. Try again later.</string>
     <string name="err_no_folder">Please choose a download folder first.</string>
     <string name="err_folder_write">Can\'t write to the download folder. Please choose it again in Settings.</string>
+    <string name="err_storage">Couldn\'t write the file. Check the free space on your phone and try again.</string>
+    <string name="err_not_media">The server didn\'t send an image or video. Try again later.</string>
     <string name="err_no_media">Nothing to download: this post has no images or videos.</string>
     <string name="err_unsupported_link">This link isn\'t from a supported platform.</string>
     <string name="err_unavailable">This content is unavailable — it may be private, deleted, paid or blocked in your region.</string>
@@ -78,7 +84,7 @@
     <string name="err_extract_failed">Couldn\'t read this %1$s link. The site may have changed — try updating the app.</string>
     <string name="err_live">Live streams can\'t be downloaded.</string>
     <string name="err_merge">Couldn\'t combine the video and audio tracks.</string>
-    <string name="err_short_link">Couldn\'t open this share link.</string>
+    <string name="err_short_link">Couldn\'t open this share link. It may have expired, or the post was deleted. Try copying the link of the post itself.</string>
     <string name="err_post_unreadable">Couldn\'t read this %1$s post. It may be private, deleted, or %1$s changed its page.</string>
     <string name="err_threads_unreadable">Couldn\'t read this post. It may be private, deleted, or Threads changed its page.</string>
 

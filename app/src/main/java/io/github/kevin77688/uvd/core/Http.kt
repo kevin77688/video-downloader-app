@@ -3,6 +3,7 @@ package io.github.kevin77688.uvd.core
 import kotlinx.coroutines.delay
 import java.io.IOException
 import java.net.HttpURLConnection
+import java.net.MalformedURLException
 import java.net.URL
 
 /** Non-2xx response. 4xx (except 408/429) is permanent and not retried. */
@@ -39,6 +40,22 @@ object Http {
     fun getText(url: String, headers: Map<String, String> = emptyMap(), userAgent: String = BROWSER_UA): String {
         val conn = open(url, headers, userAgent)
         try {
+            val status = conn.responseCode
+            if (status != 200) throw HttpStatusException(status)
+            return conn.inputStream.bufferedReader().use { it.readText() }
+        } finally {
+            conn.disconnect()
+        }
+    }
+
+    /** POSTs an empty body to [url] and returns the answer; throws [HttpStatusException] unless it is 200. */
+    fun postEmpty(url: String, headers: Map<String, String> = emptyMap(), userAgent: String = BROWSER_UA): String {
+        val conn = open(url, headers, userAgent)
+        try {
+            conn.requestMethod = "POST"
+            conn.doOutput = true
+            conn.setFixedLengthStreamingMode(0)
+            conn.outputStream.close()
             val status = conn.responseCode
             if (status != 200) throw HttpStatusException(status)
             return conn.inputStream.bufferedReader().use { it.readText() }
@@ -107,7 +124,7 @@ object Http {
             try {
                 return block()
             } catch (e: IOException) {
-                if (e is HttpStatusException && !e.retryable) throw e
+                if (e is HttpStatusException && !e.retryable || e is MalformedURLException) throw e
                 if (++attempt > MAX_RETRIES) throw e
                 delay(backoffMs(attempt))
             }
